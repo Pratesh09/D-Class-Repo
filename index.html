@@ -388,7 +388,7 @@
       elevator: {
         x: 0, z: -10.5, currentY: 0, currentFloor: 1, targetFloor: 1,
         moving: false, doorOpenRatio: 1, doorHoldTimer: 3.0, queuedFloor: null,
-        boardCooldown: 0,
+        boardCooldown: 0, passengers: [],
         cabinGroup: null, leftDoor: null, rightDoor: null, floorDisplaySprite: null
       },
 
@@ -454,11 +454,10 @@
 
       const el = state.elevator;
       el.currentY = 0; el.currentFloor = 1; el.targetFloor = 1;
-      el.moving = false; el.queuedFloor = null; el.doorOpenRatio = 1; el.boardCooldown = 0;
+      el.moving = false; el.queuedFloor = null; el.doorOpenRatio = 1; el.boardCooldown = 0; el.passengers = [];
       if (el.cabinGroup) el.cabinGroup.position.y = 0;
       refreshElevatorDisplay();
 
-      // Clear existing patients
       state.patients.forEach(p => {
         scene.remove(p.meshGroup);
         const idx = interactables.indexOf(p.hitBox);
@@ -466,7 +465,6 @@
       });
       state.patients = [];
 
-      // Reset staff NPCs to spawn wards
       state.staffNPCs.forEach((npc, idx) => {
         const w = WARDS[npc.homeWard];
         const yW = (w.floor - 1) * FLOOR_HEIGHT;
@@ -746,7 +744,6 @@
           addSlab(floorNum, -11, -6.2, -4.7, 5.2, false);
           addSlab(floorNum, 6.2, 11, -4.7, 5.2, false);
         }
-        // System Shutdown & Reset console on every floor atrium
         addSystemControlConsole(scene, -4.2, yBase, -8.8, `${floorNum}F Atrium`);
 
         addWallSegment(floorNum, -11.2, -2.1, -10.7, -10.3, { stripeHex: 0x2563eb });
@@ -754,7 +751,6 @@
         addWallSegment(floorNum, 9.9, 11.2, -10.7, -10.3, { stripeHex: 0x2563eb });
       });
 
-      // Corridor slabs
       addSlab(1, 11, 21.5, -8, 2, true);
       addSlab(1, -28, -11, -2.2, 2.2, true);
       addSlab(1, -17, 17, -17.2, -12.8, true);
@@ -764,7 +760,6 @@
       addSlab(3, 11, 56.5, -2.2, 2.2, true);
       addSlab(3, -44, -11, -2.2, 2.2, true);
 
-      // Enclosed walls for EVERY unit on Floors 1, 2, and 3
       Object.values(WARDS).forEach(w => {
         if (w.isHub) return;
         const wingInfo = WING_PALETTE[w.wing];
@@ -812,7 +807,6 @@
         const espresso = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.65, 0.65), new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6 }));
         espresso.position.set(3.8, 1.32, -0.6); espresso.userData = { interactType: 'breakroom' };
         interactables.push(espresso); g.add(espresso);
-        // System Shutdown & Reset console inside the Ground Floor Break Room
         addSystemControlConsole(g, 0.5, 0, -3.5, '1F Break Room');
         return;
       }
@@ -889,18 +883,24 @@
             el.currentY = targetY; el.currentFloor = el.targetFloor; el.moving = false; el.doorHoldTimer = 4.5; el.boardCooldown = 1.6;
             sfx.elevatorDing(); refreshElevatorDisplay();
 
-            // Batch-board waiting NPCs on this floor with non-overlapping slots
+            // Board waiting NPCs on this floor; FIRST NPC to enter sets the lift's destination floor
             const waiting = state.staffNPCs.filter(n => !n.inElevator && n.elevatorWaitFloor === el.currentFloor && n.elevatorDesiredFloor);
             if (waiting.length > 0) {
-              const destFloor = waiting[0].elevatorDesiredFloor;
-              waiting.forEach((n, idx) => {
-                if (n.elevatorDesiredFloor === destFloor) {
-                  n.inElevator = true; n.elevatorWaitFloor = null;
-                  const slotX = ((idx % 3) - 1) * 0.9;
-                  n.rig.group.position.set(el.x + slotX, el.currentY, -12.1);
+              let leadDestFloor = el.passengers.length > 0 ? el.passengers[0].desiredFloor : null;
+              waiting.forEach((n) => {
+                const slotIdx = el.passengers.length;
+                const slotX = ((slotIdx % 3) - 1) * 0.9;
+                n.inElevator = true;
+                n.elevatorWaitFloor = null;
+                n.rig.group.position.set(el.x + slotX, el.currentY, -12.1);
+                el.passengers.push({ npcId: n.id, desiredFloor: n.elevatorDesiredFloor, boardOrder: slotIdx });
+                if (leadDestFloor === null) {
+                  leadDestFloor = n.elevatorDesiredFloor;
                 }
               });
-              if (destFloor !== el.currentFloor) commandElevatorToFloor(destFloor);
+              if (leadDestFloor !== null && leadDestFloor !== el.currentFloor) {
+                commandElevatorToFloor(leadDestFloor);
+              }
             }
 
             if (el.queuedFloor && el.queuedFloor !== el.currentFloor) {
@@ -920,15 +920,27 @@
         state.player.floorY = el.currentY; state.player.y = el.currentY + EYE_HEIGHT; state.player.onGround = true; state.player.vy = 0;
       }
 
-      state.staffNPCs.forEach((npc, idx) => {
-        if (npc.inElevator) {
+      if (el.passengers.length > 0) {
+        const remaining = [];
+        el.passengers.forEach((pEntry, idx) => {
+          const npc = state.staffNPCs.find(n => n.id === pEntry.npcId);
+          if (!npc || !npc.inElevator) return;
           npc.rig.group.position.y = el.currentY;
-          if (!el.moving && el.currentFloor === npc.elevatorDesiredFloor && el.doorOpenRatio > 0.7 && el.boardCooldown <= 0.8) {
-            npc.inElevator = false; npc.floor = el.currentFloor; npc.elevatorDesiredFloor = null;
+          if (!el.moving && el.currentFloor === pEntry.desiredFloor && el.doorOpenRatio > 0.7 && el.boardCooldown <= 0.8) {
+            npc.inElevator = false;
+            npc.floor = el.currentFloor;
+            npc.elevatorDesiredFloor = null;
             npc.rig.group.position.set(el.x + ((idx % 3) - 1) * 0.8, el.currentY, -8.2);
+          } else {
+            remaining.push(pEntry);
           }
+        });
+        el.passengers = remaining;
+        if (!el.moving && el.passengers.length > 0 && el.doorHoldTimer <= 0.4) {
+          const nextFloor = el.passengers[0].desiredFloor;
+          if (nextFloor !== el.currentFloor) commandElevatorToFloor(nextFloor);
         }
-      });
+      }
 
       if (el.cabinGroup) {
         el.cabinGroup.position.y = el.currentY;
@@ -1465,3 +1477,4 @@
   </script>
 </body>
 </html>
+```[cite: 4]
